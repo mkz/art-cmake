@@ -1,0 +1,1216 @@
+  Current Dependency Map                                                                                                                                                                                            
+                                                                                                                                                                                                                  
+  What we build from source (CMake):                                                                                                                                                                                
+  - libart.so (runtime + compiler + base libraries)                                                                                                                                                                 
+  - dalvikvm64
+  - Vendored: zlib, lz4, lzma, fmtlib, cpu_features, vixl
+
+  What we borrow from Soong output:
+  - libicu_jni.so, libjavacore.so, libopenjdk.so (+ their transitive deps)
+  - Boot classpath JARs (core-oj.jar, core-libart.jar, etc.)
+  - Boot images (optional, falls back to imageless)
+
+  Roadmap Suggestions
+
+  Phase 1: Eliminate Soong-built JNI libraries
+
+  These are the biggest remaining dependency on the Soong build:
+
+  1. libjavacore.so — Build from libcore/luni/src/main/native/. ~20 source files. Dependencies: libexpat, libicu, libz. Most impactful because it provides core Java native methods.
+  2. libopenjdk.so + libopenjdkjvm.so — Build from libcore/ojluni/src/main/native/. ~40 source files. The libopenjdkjvm.so bridge is small (~5 files) and just forwards to libart.so symbols.
+  3. libicu_jni.so — This is a prebuilt from the i18n APEX. Options:
+    - Vendor the prebuilt (simplest)
+    - Build ICU4C from source and the JNI wrapper
+    - Replace with OpenHarmony's ICU integration
+
+  Phase 2: Build dex2oat with CMake
+
+  Without dex2oat, we rely on InitWithoutImage (which required our class size patch) and interpretation-only mode. Building dex2oat enables:
+  - Generating boot images matched to our runtime binary
+  - AOT compilation of DEX to native code
+  - Proper class pre-verification
+
+  dex2oat shares most of its code with libart.so (compiler, dexfile, elffile), so the incremental CMake work is modest.
+
+  Phase 3: Platform abstraction for OpenHarmony
+
+  Key areas that assume Android:
+
+  1. libartpalette — Platform abstraction layer. Currently stubs out Android-specific calls (trace, ashmem, etc.). For OpenHarmony, implement real backends:
+    - Memory mapping (ashmem → POSIX shm / mmap)
+    - Tracing (atrace → OpenHarmony HiTrace)
+    - Thread priority management
+  2. System properties — ART reads dalvik.vm.* properties via __system_property_get. Replace with OpenHarmony's parameter system or config files.
+  3. APEX/path assumptions — Hardcoded paths like /apex/com.android.art/, /system/framework/. Make these configurable via environment variables or a config file.
+  4. Signal handling — libsigchain intercepts signals for the GC and JIT. Should work on Linux-based OpenHarmony, but verify signal semantics.
+
+  Phase 4: Reduce external dependencies
+  ┌──────────────┬────────────────┬──────────────────────────────────────────────────────────────────────────┐
+  │  Dependency  │     Status     │                                  Action                                  │
+  ├──────────────┼────────────────┼──────────────────────────────────────────────────────────────────────────┤
+  │ zlib         │ Vendored       │ Keep (universal, small)                                                  │
+  ├──────────────┼────────────────┼──────────────────────────────────────────────────────────────────────────┤
+  │ lz4          │ Vendored       │ Keep (small, used for compressed DEX)                                    │
+  ├──────────────┼────────────────┼──────────────────────────────────────────────────────────────────────────┤
+  │ lzma         │ Vendored       │ Consider optional (only for OAT files)                                   │
+  ├──────────────┼────────────────┼──────────────────────────────────────────────────────────────────────────┤
+  │ fmtlib       │ Vendored       │ Keep (header-mostly)                                                     │
+  ├──────────────┼────────────────┼──────────────────────────────────────────────────────────────────────────┤
+  │ vixl         │ Vendored       │ Keep (essential for ARM/ARM64 codegen)                                   │
+  ├──────────────┼────────────────┼──────────────────────────────────────────────────────────────────────────┤
+  │ cpu_features │ Vendored       │ Keep (small)                                                             │
+  ├──────────────┼────────────────┼──────────────────────────────────────────────────────────────────────────┤
+  │ ICU          │ Soong prebuilt │ Biggest dependency to resolve — either vendor ICU4C or use OpenHarmony's │
+  ├──────────────┼────────────────┼──────────────────────────────────────────────────────────────────────────┤
+  │ libexpat     │ System         │ Used by libjavacore for XML parsing                                      │
+  ├──────────────┼────────────────┼──────────────────────────────────────────────────────────────────────────┤
+  │ libc++       │ System         │ Already switched to; could vendor LLVM's                                 │
+  └──────────────┴────────────────┴──────────────────────────────────────────────────────────────────────────┘
+  Phase 5: Standalone boot classpath
+
+  The Java side (core-oj.jar, core-libart.jar, etc.) comes from libcore/ and is built by Soong using d8/javac. For full independence:
+  - Build the Java boot classpath with javac + d8 (both available as standalone tools)
+  - Or create a minimal boot classpath with just the essential java.lang.* classes
+  - For OpenHarmony, this could be replaced with a custom core library
+
+  Immediate High-Value Actions
+
+  1. Build libopenjdkjvm.so from source — Tiny (~200 lines), eliminates the biggest ABI coupling point
+  2. Build libjavacore.so from source — Moderate effort, removes the largest Soong dependency
+  3. Make paths configurable — Environment variables for boot classpath, boot image, and library locations
+  4. Add dex2oat to CMake — Shares 90% of code with libart.so, enables boot images
+
+
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Plan: Build JNI Libraries with CMake (Eliminate Soong Dependencies)                                                                                                                                                
+                                                                                                                                                                                                                    
+ Context                                                                                                                                                                                                            
+
+ dalvikvm currently depends on 4 JNI shared libraries from the Soong build (out/host/linux-x86/lib64/):
+ - libopenjdkjvm.so — bridges libopenjdk to libart (1 source file)
+ - libandroidio.so — async close monitor (1 source file)
+ - libjavacore.so — core JNI native methods (21 source files)
+ - libopenjdk.so — OpenJDK native methods (~45 source files)
+ - libicu_jni.so — ICU JNI bridge (source NOT in tree, depends on Android's bundled ICU)
+
+ Goal: Build the first 4 libraries with CMake, eliminating Soong dependency for everything except libicu_jni.so (which requires external/icu sources not in our checkout).
+
+ System Dependencies Required
+
+ Install before building: dnf install libicu-devel expat-devel (Fedora) or apt install libicu-dev libexpat-dev (Debian).
+ OpenSSL/libcrypto dev headers already available.
+
+ New CMake Subdirectories (5 new + 2 helper libraries)
+
+ Build Order (add to cmake/CMakeLists.txt after dalvikvm):
+
+ 1. cmake/libexpat/CMakeLists.txt — Build expat from external/expat/lib/ (3 C files)
+ 2. cmake/libfdlibm/CMakeLists.txt — Build fdlibm from external/fdlibm/ (~60 C files)
+ 3. cmake/libandroidio/CMakeLists.txt — 1 file: libcore/luni/src/main/native/AsynchronousCloseMonitor.cpp
+ 4. cmake/libopenjdkjvm/CMakeLists.txt — 1 file: art/openjdkjvm/OpenjdkJvm.cc, links against art-shared
+ 5. cmake/libjavacore/CMakeLists.txt — 21 files from libcore/luni/src/main/native/, links system ICU + expat + libcrypto + ziparchive
+ 6. cmake/libopenjdk/CMakeLists.txt — ~45 files from libcore/ojluni/src/main/native/, links libopenjdkjvm + libandroidio + system ICU + libfdlibm
+
+ All built as shared libraries (the runtime loads them via dlopen).
+
+ Key Build Details
+
+ libopenjdkjvm (simplest):
+ - Source: art/openjdkjvm/OpenjdkJvm.cc
+ - Include: libcore/ojluni/src/main/native/ (for jvm.h), ART runtime headers
+ - Links: art-shared, nativehelper, log, base
+
+ libandroidio:
+ - Source: libcore/luni/src/main/native/AsynchronousCloseMonitor.cpp
+ - Links: log
+
+ libjavacore:
+ - Sources: 21 .cpp files in libcore/luni/src/main/native/
+ - Include: libcore/luni/src/main/native/ (local headers)
+ - Links: androidio, nativehelper, log, base, system ICU (-licuuc -licui18n), expat, crypto, ziparchive, z
+ - Defines: -DU_USING_ICU_NAMESPACE=0
+
+ libopenjdk:
+ - Sources: ~45 .c and .cpp files in libcore/ojluni/src/main/native/
+ - Include: libcore/luni/src/main/native/ (for shared headers like JniConstants)
+ - Links: openjdkjvm, androidio, nativehelper, log, base, system ICU, z, fdlibm
+ - Defines: -D__GLIBC__ -D_LARGEFILE64_SOURCE -D_GNU_SOURCE -DLINUX
+ - Warning suppression: -Wno-unused-parameter -Wno-unused-variable -Wno-parentheses-equality -Wno-constant-logical-operand -Wno-sometimes-uninitialized
+
+ libexpat (helper):
+ - Sources: external/expat/lib/{xmlparse.c, xmlrole.c, xmltok.c}
+ - Include: external/expat/, external/expat/lib/
+ - Defines: -DHAVE_EXPAT_CONFIG_H
+
+ libfdlibm (helper):
+ - Sources: ~60 .c files from external/fdlibm/
+ - Flags: -D_IEEE_LIBM -D__LITTLE_ENDIAN -fno-strict-aliasing -std=c99
+
+ Files to Create
+
+ 1. cmake/libexpat/CMakeLists.txt
+ 2. cmake/libfdlibm/CMakeLists.txt
+ 3. cmake/libandroidio/CMakeLists.txt
+ 4. cmake/libopenjdkjvm/CMakeLists.txt
+ 5. cmake/libjavacore/CMakeLists.txt
+ 6. cmake/libopenjdk/CMakeLists.txt
+
+ Files to Modify
+
+ 1. cmake/CMakeLists.txt — Add 6 new add_subdirectory() calls after dalvikvm, add find_package(ICU) for system ICU
+
+ libicu_jni Strategy
+
+ Keep using Soong-built libicu_jni.so from out/host/linux-x86/lib64/ for now. It requires Android's bundled ICU (libicuuc-host.so, libicui18n-host.so) which aren't in our tree. This can be addressed later by
+ either:
+ - Checking out external/icu and building it
+ - Creating a stub/shim that uses system ICU
+
+ Verification
+
+ After building, test with:
+ cd cmake && ./build.sh
+ # Then run dalvikvm with only libicu_jni from Soong:
+ LD_LIBRARY_PATH=cmake/build/lib:out/host/linux-x86/lib64 \
+   cmake/build/bin/dalvikvm64 <existing args>
+
+ The test passes if HelloWorld still prints correctly, with libopenjdkjvm.so, libjavacore.so, libopenjdk.so, and libandroidio.so all loaded from cmake/build/lib/ instead of out/host/linux-x86/lib64/.
+
+
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Plan: Add dex2oat to CMake Build System
+
+ Context
+
+ dex2oat is the ahead-of-time (AOT) compiler that compiles DEX bytecode to native OAT files. It's needed for creating boot images and pre-compiling apps. Currently it's only built via Soong. Adding it to the
+ CMake build eliminates another Soong dependency.
+
+ dex2oat consists of:
+ - libart-dex2oat — static library with 16 core sources + architecture-specific relative patchers + 1 generated operator_out file
+ - dex2oat — executable with 2 source files (dex2oat.cc, dex2oat_options.cc)
+
+ The host Soong build links dex2oat (mostly) statically via libdex2oat_static. Our CMake build will link against art-shared (libart.so) like dalvikvm does, plus the dex2oat-specific static lib.
+
+ Files to Create
+
+ 1. cmake/dex2oat/CMakeLists.txt
+
+ Static library: art-dex2oat
+
+ Core sources (16 files from art/dex2oat/):
+ aot_class_linker.cc
+ dex/quick_compiler_callbacks.cc
+ dex/verification_results.cc
+ driver/compiled_method.cc
+ driver/compiled_method_storage.cc
+ driver/compiler_driver.cc
+ interpreter/interpreter_switch_impl1.cc
+ linker/code_info_table_deduper.cc
+ linker/elf_writer_quick.cc
+ linker/image_writer.cc
+ linker/multi_oat_relative_patcher.cc
+ linker/oat_writer.cc
+ linker/relative_patcher.cc
+ sdk_checker.cc
+ transaction.cc
+ utils/swap_space.cc
+
+ Architecture-specific sources (all enabled — matching how libart-compiler does it, since all ART_ENABLE_CODEGEN_* are defined):
+ - linker/arm/relative_patcher_arm_base.cc, linker/arm/relative_patcher_thumb2.cc
+ - linker/arm64/relative_patcher_arm64.cc
+ - linker/riscv64/relative_patcher_riscv64.cc
+ - linker/x86/relative_patcher_x86.cc, linker/x86/relative_patcher_x86_base.cc
+ - linker/x86_64/relative_patcher_x86_64.cc
+
+ Generated source: operator_out for linker/image_writer.h (same pattern as libart-compiler at cmake/libart-compiler/CMakeLists.txt:224-251)
+
+ Include directories:
+ - art/dex2oat/ (PUBLIC — its own headers)
+ - art/ (PUBLIC — for art/ prefixed includes)
+ - art/runtime/ (PRIVATE — runtime headers)
+ - art/compiler/ (PRIVATE — compiler headers)
+ - art/cmdline/ (PRIVATE — for cmdline_parser.h, maps to Soong's art_cmdlineparser_headers)
+ - libnativehelper/include_jni/ (PRIVATE)
+ - ${CMAKE_BINARY_DIR}/libart-runtime/ (PRIVATE — for generated asm_defines.h)
+ - cmake/compat/ (PRIVATE — for com_android_art_flags.h stub)
+
+ Link libraries:
+ - art-compiler, artbase, dexfile, profile, elffile (from existing CMake targets)
+ - crypto (system OpenSSL — for <openssl/sha.h> SHA-1 in elf_writer_quick.cc)
+ - base, log, lz4, z
+
+ Executable: dex2oat
+
+ Sources: dex2oat.cc, dex2oat_options.cc
+
+ Links against art-dex2oat (static lib) + art-shared (libart.so) + all transitive deps. Same linking pattern as dalvikvm (links art-shared so TLS is allocated at startup), plus art-dex2oat for the compiler
+ driver.
+
+ Output: cmake/build/bin/dex2oat (no 32/64 suffix — we only build 64-bit)
+
+ Files to Modify
+
+ 2. cmake/CMakeLists.txt
+
+ Add after the JNI libraries section (before Summary):
+ # dex2oat - ahead-of-time compiler
+ add_subdirectory(dex2oat)
+
+ Add to summary messages:
+ message(STATUS "  - dex2oat")
+
+ Key Design Decisions
+
+ 1. Link against art-shared (not static): Like dalvikvm, dex2oat links against libart.so. This avoids duplicating the whole ART runtime in the binary and matches runtime expectations. The Soong host build uses
+ static linking to avoid bundling .so files in prebuilts, but that's not a concern for us.
+ 2. System OpenSSL for SHA-1: elf_writer_quick.cc includes <openssl/sha.h> for build ID generation. System libcrypto provides this (already used by libjavacore). No need to build BoringSSL.
+ 3. All architecture patchers enabled: All ART_ENABLE_CODEGEN_* defines are already set globally in cmake/CMakeLists.txt, so all arch-specific sources are included unconditionally (matching libart-compiler's
+ approach).
+
+ Verification
+
+ cd cmake && ./build.sh
+ # Check binary exists:
+ ls -la build/bin/dex2oat
+ # Basic sanity test:
+ ./build/bin/dex2oat --help
+
+
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+Plan: Platform Abstraction for OpenHarmony Porting
+
+ Context
+
+ The CMake build currently assumes a Linux/glibc host. To port dalvikvm, dex2oat, and their dependency libraries to OpenHarmony (OHOS), we need to abstract platform-specific code behind a clean interface.
+ OpenHarmony uses musl libc, HiLog for logging, and its own NDK with clang-15 toolchain. The OHOS SDK is at /opt/ohos-sdk/, target is the OHOS x86_64 emulator.
+
+ Key OHOS SDK facts discovered:
+ - Toolchain file: /opt/ohos-sdk/sdk/default/openharmony/native/build/cmake/ohos.toolchain.cmake
+ - Sets CMAKE_SYSTEM_NAME=OHOS, defines __MUSL__
+ - Compiler: clang-15, uses --rtlib=compiler-rt, -fuse-ld=lld, links -lunwind
+ - Sysroot: /opt/ohos-sdk/sdk/default/openharmony/native/sysroot/
+ - x86_64 libs: .../sysroot/usr/lib/x86_64-linux-ohos/
+ - Available: libhilog_ndk.z.so, libz.so, libc.so, libc.a, libdl.a, libpthread.a
+ - Not available: libcap, libcrypto (OpenSSL), system libc++ (OHOS bundles its own)
+ - HiLog API: OH_LOG_Print(type, level, domain, tag, fmt, ...) in <hilog/log.h>
+
+ Implementation Phases
+
+ Phase 1: CMake Cross-Compilation Infrastructure
+
+ File: cmake/ohos.cmake (new)
+
+ OHOS platform configuration module, included when CMAKE_SYSTEM_NAME == "OHOS":
+ - Set HOST_OHOS=TRUE, HOST_LINUX=FALSE
+ - Add defines: -D__OHOS__
+ - ANDROID_HOST_MUSL is already set by the strlcpy check (musl has strlcpy)
+
+ File: cmake/CMakeLists.txt (modify)
+
+ Changes at platform detection (around line 100):
+ - Add: elseif(CMAKE_SYSTEM_NAME STREQUAL "OHOS") → set(HOST_OHOS TRUE), add_definitions(-D__OHOS__)
+ - Wrap -stdlib=libc++ in if(NOT HOST_OHOS) (OHOS clang defaults to its own libc++, passing -stdlib=libc++ breaks sysroot resolution)
+ - Wrap cpu_features build in if(NOT HOST_OHOS) (x86-specific Linux implementation)
+ - Include ohos.cmake when OHOS detected
+
+ OHOS build invocation:
+ cd cmake && mkdir -p build_ohos && cd build_ohos
+ cmake .. -DCMAKE_TOOLCHAIN_FILE=/opt/ohos-sdk/sdk/default/openharmony/native/build/cmake/ohos.toolchain.cmake \
+          -DOHOS_ARCH=x86_64
+ cmake --build . --parallel $(nproc)
+
+ Phase 2: Logging — HiLog Backend
+
+ Approach: Keep __android_log_* as the internal API (no ART source changes). Create an OHOS-specific log_stub that routes to HiLog.
+
+ File: cmake/liblog/log_stub_ohos.cpp (new)
+
+ Same extern "C" API as log_stub.cpp, but __android_log_write_log_message() calls OH_LOG_Print():
+
+ Android priority → HiLog level:
+   VERBOSE,DEBUG → LOG_DEBUG(3)
+   INFO         → LOG_INFO(4)
+   WARN         → LOG_WARN(5)
+   ERROR        → LOG_ERROR(6)
+   FATAL        → LOG_FATAL(7)
+
+ HiLog domain: 0x0A27 (hex for "ART"). Tag passed through from Android API.
+
+ File: cmake/liblog/CMakeLists.txt (modify)
+
+ Select source and link HiLog:
+ if(HOST_OHOS)
+     set(LIBLOG_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/log_stub_ohos.cpp)
+ else()
+     set(LIBLOG_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/log_stub.cpp)
+ endif()
+ # ... after creating target:
+ if(HOST_OHOS)
+     target_link_libraries(log PRIVATE hilog_ndk.z)
+ endif()
+
+ Phase 3: Fix Missing System Libraries
+
+ libcap (Linux capabilities) — not on OHOS
+
+ File: cmake/libart-runtime/CMakeLists.txt (modify)
+ - Wrap cap link in if(NOT HOST_OHOS)
+ - Add compile define ART_NO_LIBCAP for OHOS to skip cap_get_proc calls in runtime
+
+ File: art/runtime/thread.cc or wherever cap_get_proc is called (modify)
+ - Guard with #ifndef __OHOS__ or #ifndef ART_NO_LIBCAP
+
+ libcrypto (OpenSSL SHA-1) — not on OHOS
+
+ File: cmake/dex2oat/CMakeLists.txt (modify)
+ - Wrap crypto link in if(NOT HOST_OHOS)
+ - For OHOS: provide a minimal SHA-1 stub or use a bundled implementation (e.g., the ~100-line public domain SHA-1 from the Internet)
+ - Alternatively, define ART_NO_OPENSSL and skip the build-ID SHA-1 computation in elf_writer_quick.cc
+
+ -stdlib=libc++ linker/compiler flags
+
+ File: cmake/CMakeLists.txt (modify)
+ - Already handled in Phase 1: wrap in if(NOT HOST_OHOS)
+
+ cpu_features — x86 Linux-specific
+
+ File: cmake/CMakeLists.txt (modify)
+ - Wrap cpu_features build and all references in if(NOT HOST_OHOS)
+ - Provide empty stub target for OHOS: add_library(cpu_features INTERFACE)
+
+ Phase 4: Signal Chain — OHOS musl libc Name
+
+ File: art/sigchainlib/sigchain.cc (modify — one line)
+
+ Add OHOS case for musl's libc.so name:
+ #elif defined(__OHOS__)
+   constexpr const char* libc_name = "libc.so";
+ #elif defined(__GLIBC__)
+   constexpr const char* libc_name = "libc.so.6";
+
+ On OHOS, musl's shared library is libc.so (not libc_musl.so or libc.so.6).
+
+ Phase 5: No-Op Phases (existing fallbacks work)
+
+ These components need no changes for the initial OHOS port:
+
+ - System properties (system/libbase/properties.cpp): Weak-symbol fallback provides process-local property store — works on any platform
+ - Compat header (cmake/compat/global_nullptr_t.h): _GNU_SOURCE works with musl, nullptr_t fix is toolchain-agnostic
+ - libartpalette (palette_fake.cc): Fake/stub implementation returns NOT_SUPPORTED — runtime handles gracefully
+ - libnativehelper: JniInvocation falls back to libart.so when properties unavailable
+ - libnativebridge/libnativeloader: dlopen-based abstractions, work as-is
+ - Threading/futex: OHOS uses Linux kernel, futex syscalls available
+ - Memory mapping: Standard POSIX mmap/mprotect/madvise work with musl
+
+ Summary of All File Changes
+
+ New files (2):
+
+ 1. cmake/ohos.cmake — OHOS platform config module (~15 lines)
+ 2. cmake/liblog/log_stub_ohos.cpp — HiLog backend for Android log API (~200 lines, mirrors log_stub.cpp structure)
+
+ Modified files (5):
+
+ 3. cmake/CMakeLists.txt — OHOS platform detection, conditional flags/libraries
+ 4. cmake/liblog/CMakeLists.txt — Platform-conditional log backend selection
+ 5. cmake/libart-runtime/CMakeLists.txt — Make libcap conditional
+ 6. cmake/dex2oat/CMakeLists.txt — Make libcrypto conditional
+ 7. art/sigchainlib/sigchain.cc — Add OHOS libc.so name (~3 lines)
+
+ Files confirmed NO changes needed:
+
+ - cmake/compat/global_nullptr_t.h
+ - system/libbase/properties.cpp
+ - art/libartpalette/system/palette_fake.cc
+ - cmake/libnativehelper/CMakeLists.txt
+ - cmake/libnativebridge/CMakeLists.txt
+ - cmake/libnativeloader/CMakeLists.txt
+
+ Implementation Order
+
+ 1. Phase 1 (CMake infra) — enables cross-compilation attempt
+ 2. Phase 2 (Logging) — required for output on OHOS
+ 3. Phase 3 (Missing libs) — fix link errors
+ 4. Phase 4 (Sigchain) — one-line fix
+
+ After each phase, attempt the OHOS cross-compile and fix errors iteratively.
+
+ Verification
+
+ Linux host regression (must still pass):
+
+ cd cmake && ./build.sh
+ LD_LIBRARY_PATH=build/lib build/bin/dalvikvm64 -help
+
+ OHOS x86_64 cross-build:
+
+ cd cmake && mkdir -p build_ohos && cd build_ohos
+ cmake .. -DCMAKE_TOOLCHAIN_FILE=/opt/ohos-sdk/sdk/default/openharmony/native/build/cmake/ohos.toolchain.cmake -DOHOS_ARCH=x86_64
+ cmake --build . --parallel $(nproc)
+ file bin/dalvikvm64  # should show: ELF 64-bit LSB executable, x86-64
+ readelf -d lib/libart.so | grep NEEDED  # verify no glibc-specific deps
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+
+  ---                                                 
+  Architecture Overview                                                                                                                                                                                             
+                                            
+  A "Hello World TextView" Android app requires four stacked layers:                                                                                                                                                
+                                           
+  ┌──────────────────────────────────────────────────────┐                                                                                                                                                          
+  │  4. App DEX (classes.dex, APK resources)             │ ← architecture-neutral                                                                                                                                   
+  ├──────────────────────────────────────────────────────┤                                                                                                                                                          
+  │  3. Android Framework (framework.jar)                 │ ← mostly Java, needs JNI                                                                                                                                
+  │     Activity, View, TextView, LayoutInflater,        │
+  │     Resources, Canvas, Handler, Looper...            │
+  ├──────────────────────────────────────────────────────┤
+  │  2. Core Java Library (core-oj.jar, core-libart.jar) │ ← needs JNI libs
+  │     java.lang, java.util, java.io, java.net...       │
+  │     JNI: libjavacore.so, libopenjdkjvm.so            │
+  ├──────────────────────────────────────────────────────┤
+  │  1. ART Runtime (libart.so, dalvikvm64)              │ ← done for OHOS ✓
+  └──────────────────────────────────────────────────────┘
+
+  Layer 1 is done. Layers 2, 3, and 4 are needed in sequence.
+
+  ---
+  Phase-by-Phase Roadmap
+
+  Phase 0 — Verify OHOS SDK dependencies (1 day)
+
+  Before building anything, check what the OHOS SDK sysroot already provides:
+  ls /opt/ohos-sdk/sdk/default/openharmony/native/sysroot/usr/include/unicode/
+  ls /opt/ohos-sdk/sdk/default/openharmony/native/sysroot/usr/lib/x86_64-linux-ohos/ | grep icu
+
+  Key unknowns:
+  - Does the OHOS sysroot include ICU headers/libs? (libicuuc.so, libicui18n.so) — this gates whether we can build libjavacore.so
+  - Is libssl.so/libcrypto.so available? — needed by conscrypt.jar
+
+  OHOS is based on OpenHarmony which does bundle ICU, but the SDK exposure varies. If ICU is present, Phase 1 becomes much simpler.
+
+  ---
+  Phase 1 — Build JNI libraries for OHOS (1–3 days)
+
+  The JNI libs that core-oj.jar and core-libart.jar call into are already in the CMake tree but excluded from the OHOS build (if(NOT HOST_OHOS) guard we added). The dependency chain is:
+
+  libexpat → (none)
+  libfdlibm → (none)
+  libandroidio → libbase, libziparchive
+  libopenjdkjvm → libbase, liblog
+  libjavacore → libexpat + libfdlibm + libandroidio + libopenjdkjvm + ICU
+  libopenjdk → libjavacore + (maybe libssl)
+
+  What to do: Remove the HOST_OHOS exclusion guard, attempt the build, and fix OHOS-specific issues iteratively. The ICU situation determines the path:
+
+  - If ICU is in sysroot: configure find_package(ICU) with the sysroot path, build normally
+  - If ICU is missing: Build with ANDROID_ICULESS=1 (ART supports an ICU-less mode where regex/collation fall back to stubs), or find OHOS ICU package separately
+
+  Deliverable: All JNI .so files cross-compiled for OHOS.
+
+  ---
+  Phase 2 — Verify plain Java "Hello World" on OHOS (1 day)
+
+  Once the JNI libs are built, push everything to the emulator and test:
+
+  # Push binaries
+  hdc file send cmake/build_ohos/bin/dalvikvm64 /data/local/tmp/dalvikvm64
+  hdc file send cmake/build_ohos/lib/libart.so /data/local/tmp/
+  hdc file send cmake/build_ohos/lib/libjavacore.so /data/local/tmp/
+  hdc file send cmake/build_ohos/lib/libopenjdkjvm.so /data/local/tmp/
+  # ... all JNI libs ...
+  hdc file send out/host/linux-x86/apex/com.android.art/javalib/core-oj.jar /data/local/tmp/
+  hdc file send out/host/linux-x86/apex/com.android.art/javalib/core-libart.jar /data/local/tmp/
+  hdc file send test_dex/bafea721/001-HelloWorld.jar /data/local/tmp/
+
+  # Run — no boot image yet, use interpret-only
+  hdc shell "cd /data/local/tmp && LD_LIBRARY_PATH=/data/local/tmp \
+    ./dalvikvm64 \
+    -Xbootclasspath:/data/local/tmp/core-oj.jar:/data/local/tmp/core-libart.jar \
+    -Xnoimage-dex2oat \
+    -cp /data/local/tmp/001-HelloWorld.jar Main"
+
+  The boot images (boot.art) are compiled for Linux host ABI. Rather than trying to use them directly, the -Xnoimage-dex2oat flag tells ART to interpret from DEX without pre-compiled images. Slower, but works
+  cross-platform.
+
+  Deliverable: Hello World prints to stdout on OHOS.
+
+  ---
+  Phase 3 — Android Framework Layer (the main work, 2–4 weeks)
+
+  This is the core of the compatibility layer. Two sub-approaches:
+
+  Option A — Use AOSP framework.jar (ambitious)
+
+  AOSP's framework.jar contains the actual Android framework as DEX. It's ~15MB and mostly pure Java (Activity, View, TextView, etc. are all Java). The JNI boundary is libandroid_runtime.so.
+
+  What this requires:
+  1. Obtain framework.jar (extract from a published AOSP build artifact — sdk-repo-linux-x86_64-*.zip from AOSP CI)
+  2. Write libandroid_runtime_ohos.so — a JNI library that satisfies all the native methods that framework.jar calls, backed by OHOS NDK APIs
+
+  The native methods framework.jar calls cover:
+  - android.view.Surface → OH_NativeWindow (OHOS equivalent)
+  - android.graphics.Canvas → OH_Drawing_Canvas (OHOS Drawing API)
+  - android.graphics.Paint/Bitmap → OH_Drawing_Pen/Brush/Bitmap
+  - android.os.Looper → OHOS event loop (or plain pthread + pipe)
+  - android.content.res.Resources → custom APK resource reader (binary XML parser)
+
+  Option B — Write minimal Android stubs (pragmatic first step)
+
+  Write ~1000 lines of Java that implement just the classes needed for Hello World, and a small JNI backend:
+
+  android/
+    app/Activity.java             # lifecycle callbacks, setContentView()
+    content/Context.java          # getSystemService(), getResources()
+    content/res/Resources.java    # getString(), getLayout()
+    os/Looper.java                # simple main loop
+    os/Handler.java               # post(), sendMessage()
+    view/View.java                # measure/layout/draw framework
+    view/ViewGroup.java           # child management
+    view/LayoutInflater.java      # binary XML inflation
+    widget/TextView.java          # text drawing via JNI
+    graphics/Canvas.java          # JNI to OH_Drawing_Canvas
+    graphics/Paint.java           # JNI to OH_Drawing_Pen/Brush
+
+  jni/
+    android_view_Canvas.cpp       # Canvas → OH_Drawing_Canvas
+    android_widget_TextView.cpp   # text rendering → OH_Drawing_TextBlob
+    android_app_Activity.cpp      # window creation → OH_NativeWindow
+
+  This is Option B's advantage: you control the surface area and can iterate fast. You only implement what Hello World needs.
+
+  Recommendation: Start with Option B, then progressively replace stubs with Option A's AOSP code as needed.
+
+  ---
+  Phase 4 — Packaging as OHOS HAP (2–3 days)
+
+  The OHOS app that hosts everything would be structured as:
+
+  MyApp.hap/
+    entry/
+      src/main/
+        cpp/
+          runtime_host.cpp        # native ability: loads dalvikvm, runs Android app
+          CMakeLists.txt
+        ets/
+          entryability/
+            EntryAbility.ets      # OHOS entry point, initializes XComponent
+        resources/
+          base/layout/
+            Main.ets              # XComponent for rendering surface
+    libs/
+      x86_64/
+        libart.so                 # our OHOS-built ART
+        libjavacore.so
+        ...
+    assets/
+      framework.jar               # Android framework DEX
+      app.apk                     # the Android app to run
+
+  The native layer (runtime_host.cpp):
+  1. Receives the OH_NativeXComponent surface
+  2. Initializes JNI (JNI_CreateJavaVM via libart.so)
+  3. Sets up bootclasspath (core-oj.jar:framework.jar)
+  4. Loads and starts the Android ActivityThread
+
+  ---
+  Concrete First Steps (in order)
+
+  1. Check OHOS SDK for ICU/SSL — determines JNI lib buildability
+  2. Build JNI libs for OHOS — enables core Java
+  3. Test plain Java Hello World on emulator — validates the runtime end-to-end
+  4. Write minimal android.graphics.Canvas + android.widget.TextView stubs — just enough for text rendering via OH_Drawing API
+  5. Write minimal android.app.Activity + android.view.View — just enough to call onCreate → setContentView → onDraw
+  6. Package as HAP and test end-to-end
+
+  The render path for a TextView is the critical proof of concept: TextView.onDraw(Canvas) calls Canvas.drawText() → JNI → OH_Drawing_TextBlob → OH_NativeXComponent surface → OHOS compositor.
+
+  Once that chain works, you have the foundation to expand the API surface. The good news is that most of the View framework logic (measure, layout, draw traversal, click handling) is pure Java and can be copied
+  verbatim from AOSP once the JNI rendering boundary works.
+
+✻ Baked for 4m 32s                               
+
+
+
+
+
+● Phase 3b is complete. Here's a summary of everything that was created:      
+                                                                                                                                                                                                                    
+  ---                                                                          
+  Phase 3b Complete — Android Framework Shim                                                                                                                                                                        
+                                                      
+  All files are in cmake/android-compat/.                                                                                                                                                                           
+                                                                              
+  New files this session (7):                                                                                                                                                                                       
+                                                                               
+  ┌─────────────────────────────────────────────┬────────────────────────────────────────────────────────────────────────────────────────────────────────┐                                                          
+  │                    File                     │                                                Purpose                                                 │                                                          
+  ├─────────────────────────────────────────────┼────────────────────────────────────────────────────────────────────────────────────────────────────────┤                                                          
+  │ src/android/os/Looper.java                  │ Stub main looper — prepareMainLooper()/loop() are no-ops                                               │                                                          
+  ├─────────────────────────────────────────────┼────────────────────────────────────────────────────────────────────────────────────────────────────────┤                                                          
+  │ src/android/os/Handler.java                 │ Stub handler — post(Runnable) runs immediately                                                         │                                                          
+  ├─────────────────────────────────────────────┼────────────────────────────────────────────────────────────────────────────────────────────────────────┤                                                          
+  │ src/android/app/Application.java            │ Global app state; onCreate() called by ActivityThread                                                  │                                                          
+  ├─────────────────────────────────────────────┼────────────────────────────────────────────────────────────────────────────────────────────────────────┤                                                          
+  │ src/android/app/Activity.java               │ Full lifecycle (onCreate→onStart→onResume→…); setContentView() triggers measure/layout/draw            │                                                          
+  ├─────────────────────────────────────────────┼────────────────────────────────────────────────────────────────────────────────────────────────────────┤                                                          
+  │ src/android/app/ActivityThread.java         │ Entry point — main(String[]) reflectively instantiates any Activity class and drives its lifecycle     │                                                          
+  ├─────────────────────────────────────────────┼────────────────────────────────────────────────────────────────────────────────────────────────────────┤                                                          
+  │ testapp/com/example/hello/MainActivity.java │ Hello World — creates a TextView, calls setText("Hello, OpenHarmony!"), calls setContentView()         │                                                          
+  ├─────────────────────────────────────────────┼────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+  │ build.sh                                    │ Build script: ./build.sh classes (javac), ./build.sh dex (+ d8), ./build.sh run (executes on host ART) │
+  └─────────────────────────────────────────────┴────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+
+  How to run (once javac and d8 are available):
+
+  cd cmake/android-compat
+  ./build.sh dex     # → build/classes.dex
+
+  # On host (Linux, after cmake build):
+  ./build.sh run
+
+  # On OHOS device/emulator (push build/classes.dex, then):
+  dalvikvm64 -cp /data/local/tmp/classes.dex \
+      android.app.ActivityThread \
+      com.example.hello.MainActivity
+
+  Expected output:
+  I/ActivityThread: Starting activity: com.example.hello.MainActivity
+  I/Activity: MainActivity.onCreate()
+  I/MainActivity: Hello from ART on OHOS!
+  I/TextView: setText: "Hello, OpenHarmony!"
+  I/Activity: setContentView: TextView{text="Hello, OpenHarmony!"}
+  I/Activity: MainActivity.onStart()
+  I/Activity: MainActivity.onResume()
+  ...
+
+
+
+  ---                                          
+  Implementation Report: ART on OpenHarmony OS — Full Project History                                                                                                                                               
+                                                                                                                                                                                                                   
+  Objective: Take Android's ART runtime (dalvikvm64, libart.so, dex2oat) from its original Google Soong build system, create a portable standalone CMake build that works on a Linux host, cross-compile that build 
+  to OpenHarmony OS (OHOS), and then build a minimal Android framework shim layer so that real Android application code can execute on top of OHOS-hosted ART.                                                      
+                                                                                                                                                                                                                    
+  ---                                                                                                                                                                                                               
+  Chapter 1: Standalone CMake Build System for ART on Linux
+                                                                                                                                                                                                                    
+  Background                                                                                                                                                                                                        
+                                                                                                                                                                                                                    
+  ART's canonical build system is Google's Soong (the Android.bp-based system used in the Android Open Source Project). Soong is deeply integrated with the Android source tree, requires envsetup.sh, a full AOSP  
+  checkout, and generates hundreds of intermediate targets that are impractical to replicate outside the Android build environment. The first major effort was replacing Soong with a self-contained CMake build    
+  that compiles dalvikvm64 and libart.so on a plain Linux host using only standard system packages.                                                                                                                 
+                                                                                                                                                                                                                    
+  Dependency Graph Reconstruction
+
+  ART does not exist in isolation — it pulls in a large tree of Android platform libraries. The full dependency chain was reconstructed from the relevant Android.bp files and encoded in CMake subdirectory
+  ordering (which is the dependency graph):
+
+  liblog → libbase → libziparchive → libvixl → libartpalette
+  → libartbase → libdexfile → libprofile → libelffile
+  → libunwindstack → libsigchain → libnativehelper
+  → libnativebridge → libnativeloader
+  → libart-runtime → libart-compiler → libart.so → dalvikvm64
+                                                 → dex2oat
+
+  Additionally, six external/third-party libraries are built from source rather than depending on system packages:
+
+  ┌──────────────┬────────────────────────────┬────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+  │   Library    │      Source location       │                                                 Reason                                                 │
+  ├──────────────┼────────────────────────────┼────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+  │ zlib         │ external/zlib/             │ Must be built with ZLIB_CONST to make z_stream.next_in const-correct; system zlib does not define this │
+  ├──────────────┼────────────────────────────┼────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+  │ lz4          │ external/lz4/lib/          │ OAT/VDEX file compression                                                                              │
+  ├──────────────┼────────────────────────────┼────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+  │ lzma         │ external/lzma/C/           │ ELF debug data, stack unwinding                                                                        │
+  ├──────────────┼────────────────────────────┼────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+  │ fmtlib       │ external/fmtlib/           │ Used throughout libbase                                                                                │
+  ├──────────────┼────────────────────────────┼────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+  │ cpu_features │ external/cpu_features/src/ │ Runtime x86 ISA detection                                                                              │
+  ├──────────────┼────────────────────────────┼────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+  │ zstd         │ external/zstd/lib/         │ Stack unwinding dictionary compression                                                                 │
+  └──────────────┴────────────────────────────┴────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+
+  The cmake/CMakeLists.txt Top-Level Build
+
+  The top-level file handles platform detection, global flags, generated headers, and subdirectory inclusion.
+
+  Compiler enforcement. GCC is rejected at configure time; only Clang produces correct ART output.
+
+  C++ standard library. ART requires libc++ (LLVM's C++ library), not libstdc++. The flag -stdlib=libc++ is injected globally.
+
+  Force-included compatibility header (cmake/compat/global_nullptr_t.h). Included in every C++ translation unit via -include. Solves two independent issues:
+  - Newer glibc (2.38+) added strlcpy which conflicts with ART's own shim; the header defines ANDROID_HOST_MUSL (detected via CMake check_symbol_exists) to suppress ART's redefinition.
+  - Newer libstdc++ moved nullptr_t into the std:: namespace. ART code uses it without qualification, so the header re-exports std::nullptr_t as ::nullptr_t.
+  - Ensures siginfo_t and struct sigaction are always available by guaranteeing _GNU_SOURCE is defined before any system header.
+
+  Global defines matching Soong values (from art/build/art.go):
+
+  ART_DEFAULT_GC_TYPE_IS_CMC=1         # Concurrent Mark-Compact GC
+  ART_USE_READ_BARRIER=1               # Baker read barriers
+  ART_READ_BARRIER_TYPE_IS_BAKER=1
+  ART_USE_TLAB=1                       # Thread-local allocation buffers
+  ART_PAGE_SIZE_AGNOSTIC=1
+  ART_DLOPEN_LIBART=1                  # JNI invocation via dlopen
+  ART_ENABLE_CODEGEN_{arm,arm64,riscv64,x86,x86_64}
+  ART_STACK_OVERFLOW_GAP_*=8192        # For all architectures
+  ART_FRAME_SIZE_LIMIT=1744
+  ART_BASE_ADDRESS=0x70000000
+  ZIPARCHIVE_DISABLE_CALLBACK_API=1    # Avoids incfs_support dependency
+  USE_D8_DESUGAR=1
+
+  Key Libraries Implemented
+
+  liblog (cmake/liblog/log_stub.cpp)
+  Implements the complete __android_log_* API surface (__android_log_write, __android_log_print, __android_log_vprint, __android_log_assert, __android_log_is_loggable, logger/aborter callbacks, event/binary
+  logging stubs). On Linux the output goes to stdout/stderr. Compiled with FAKE_LOG_DEVICE=1.
+
+  libbase (system/libbase/)
+  Android's foundational utility library: file utilities, string operations, logging, properties, process utilities. Includes a weak-symbol fallback for Android system properties — providing a process-local
+  key/value store on any platform that lacks a real init-managed property service.
+
+  libziparchive (system/libziparchive/)
+  ZIP reading/writing. ZIPARCHIVE_DISABLE_CALLBACK_API=1 prevents it from pulling in incfs_support which only exists inside a full Android tree.
+
+  libvixl (external/vixl/)
+  ARM/ARM64 macro assembler used by the optimizing compiler. Compiled for both T32 and A64 instruction sets regardless of host architecture, because the compiler must be able to emit code for all targets.
+
+  libartpalette (art/libartpalette/)
+  Platform abstraction layer. On Linux, palette_fake.cc returns NOT_SUPPORTED for all operations (jit_cache locking, madvise, atrace, etc.). ART degrades gracefully when these return unsupported.
+
+  libartbase (art/libbase/)
+  ART-specific utilities: arena allocators, bit vectors, memory maps, metrics, compiler filters, runtime debugging. The Unix memory-map implementation (mem_map_unix.cc) is selected; the Windows variant is
+  excluded. On Linux, libcap is linked for Linux capability queries (cap_get_proc).
+
+  libdexfile / libprofile / libelffile
+  DEX file parsing, profile data handling (.prof files), and ELF file reading/writing. Each pulls from art/libdexfile/, art/libprofile/, art/libelffile/ respectively.
+
+  libunwindstack (system/unwinding/libunwindstack/)
+  Stack unwinding for crash reporting and the ART GC. Links lzma, zstd, and procinfo.
+
+  libsigchain (art/sigchainlib/)
+  Signal interception layer. ART intercepts SIGSEGV, SIGBUS, etc. for its own purposes (null dereference handling, stack overflow) while still forwarding unhandled signals to the application's registered
+  handlers. On Linux it uses dlopen("libc.so.6") to get the raw signal functions.
+
+  libnativehelper / libnativebridge / libnativeloader
+  JNI helper functions, native bridge abstraction (for running ARM code on x86), and native library loading (dlopen wrappers). These work as-is on any POSIX platform.
+
+  libart-runtime (~600 source files)
+  The ART runtime engine. Major subsystems:
+  - Interpreter: bytecode interpreter plus mterp (hand-optimized x86_64 assembly interpreter). The mterp assembly is generated at build time by concatenating per-opcode .S files from
+  art/runtime/interpreter/mterp/x86_64ng/ using gen_mterp.py.
+  - GC: Concurrent copying GC with Baker read barriers, mark-sweep, allocation tracking, card tables, and thread-local allocation buffers.
+  - JIT: Profile-guided just-in-time compilation with code cache management.
+  - JNI: Complete JNI environment implementation, reference tables, ID management.
+  - Class linker: Loads and resolves .dex/.oat class definitions.
+  - Verifier: Bytecode verification for all loaded classes.
+  - Entrypoints: Architecture-specific call entrypoints for object allocation, field access, method dispatch, and type checking.
+
+  A custom CMake command compiles art/tools/cpp-define-generator/asm_defines.cc with -S (to assembly) and pipes it through make_header.py to extract numeric constants into asm_defines.h. This mimics what Soong
+  does through a bespoke code generator.
+
+  libart-compiler (~100 source files)
+  ART's optimizing compiler. Implements SSA construction, a full suite of optimization passes (inlining, GVN, DCE, loop optimization, bounds-check elimination, etc.), register allocation, and code generation
+  backends for x86_64, x86, ARM64, ARM, and RISC-V. All backends are compiled unconditionally so the host can cross-compile to any target architecture.
+
+  libart.so — the combined shared library
+  libart-runtime and libart-compiler are kept as static libraries internally, then linked into libart.so with --whole-archive to ensure no symbols are dropped. All static dependency libraries (libartbase,
+  libdexfile, libprofile, libelffile, libartpalette, libunwindstack, libvixl, libsigchain, libbase, liblog, and the six external libraries) are also statically absorbed. The result is a single self-contained .so
+  that dalvikvm64 finds at runtime via dlopen.
+
+  dalvikvm64 (art/dalvikvm/dalvikvm.cc)
+  Single-source-file executable. Parses command-line arguments, invokes JniInvocation::Init() to dlopen libart.so, and starts the VM. Linked with --export-dynamic to make its TLS layout available to the
+  dynamically loaded libart.so.
+
+  dex2oat (art/dex2oat/)
+  Ahead-of-time compiler. 38 source files covering AOT class linking, OAT file writing, ELF file writing with section layout, image generation, and architecture-specific relative patchers. Links libcrypto
+  (OpenSSL) on Linux to compute SHA-1 build IDs for ELF files.
+
+  JNI Runtime Libraries
+
+  These are loaded by the Java class library at runtime (not at VM startup):
+
+  libandroidio.so — AsynchronousCloseMonitor: signals blocked I/O threads when a file descriptor is closed.
+
+  libopenjdkjvm.so — Bridges the JVM interface (jvm.h) to ART's internal APIs.
+
+  libjavacore.so — 30 native files implementing core Java library methods: math, ICU bindings (text, locale, collation), ZIP/deflate, memory operations. On Linux, boringssl_compat.c adds BN_le2bn and
+  BN_bn2le_padded which system OpenSSL lacks.
+
+  libopenjdk.so — 70 native files: socket I/O, file I/O, network, math, process management, compression via zlib.
+
+  Generated Stub Files
+
+  Several headers are auto-generated in the Soong build by aconfig (Android's feature-flag system) or other code generators. Since those generators are not available outside the Android tree, stub versions were
+  created:
+
+  cmake/compat/com_android_art_flags.h — Stubs all ART feature flags to return false: always_enable_profile_code(), use_generational_cmc(), fast_baseline_compiler(), virtual_thread_impl_v1(), art_service_v3(),
+  executable_method_file_offsets(), test().
+
+  Build Result
+
+  The Linux host build produces:
+  cmake/build/bin/dalvikvm64
+  cmake/build/bin/dex2oat
+  cmake/build/lib/libart.so
+  cmake/build/lib/libjavacore.so
+  cmake/build/lib/libopenjdk.so
+  cmake/build/lib/libopenjdkjvm.so
+  cmake/build/lib/libandroidio.so
+
+  Run with: LD_LIBRARY_PATH=cmake/build/lib cmake/build/bin/dalvikvm64 -help
+
+  ---
+  Chapter 2: Platform Abstraction Layer — Porting ART from Linux to OHOS
+
+  OHOS SDK Characterization
+
+  Before any code changes, the OHOS SDK at /opt/ohos-sdk/ was analyzed:
+
+  ┌───────────────────┬───────────────────────────────────────────────────────────────────────────────┐
+  │     Property      │                                     Value                                     │
+  ├───────────────────┼───────────────────────────────────────────────────────────────────────────────┤
+  │ Toolchain file    │ /opt/ohos-sdk/sdk/default/openharmony/native/build/cmake/ohos.toolchain.cmake │
+  ├───────────────────┼───────────────────────────────────────────────────────────────────────────────┤
+  │ CMAKE_SYSTEM_NAME │ OHOS                                                                          │
+  ├───────────────────┼───────────────────────────────────────────────────────────────────────────────┤
+  │ Compiler          │ clang-15                                                                      │
+  ├───────────────────┼───────────────────────────────────────────────────────────────────────────────┤
+  │ Runtime library   │ --rtlib=compiler-rt                                                           │
+  ├───────────────────┼───────────────────────────────────────────────────────────────────────────────┤
+  │ Linker            │ -fuse-ld=lld                                                                  │
+  ├───────────────────┼───────────────────────────────────────────────────────────────────────────────┤
+  │ Unwind library    │ -lunwind                                                                      │
+  ├───────────────────┼───────────────────────────────────────────────────────────────────────────────┤
+  │ Sysroot           │ .../native/sysroot/                                                           │
+  ├───────────────────┼───────────────────────────────────────────────────────────────────────────────┤
+  │ x86_64 libs       │ .../sysroot/usr/lib/x86_64-linux-ohos/                                        │
+  ├───────────────────┼───────────────────────────────────────────────────────────────────────────────┤
+  │ Available         │ libhilog_ndk.z.so, libz.so, libc.so, libicu.so                                │
+  ├───────────────────┼───────────────────────────────────────────────────────────────────────────────┤
+  │ Not available     │ libcap, libcrypto (OpenSSL), system libc++                                    │
+  └───────────────────┴───────────────────────────────────────────────────────────────────────────────┘
+
+  The OHOS toolchain sets CMAKE_SYSTEM_NAME=OHOS and defines __MUSL__ (the C library is musl). The compiler defaults to its own bundled libc++ and must not be given -stdlib=libc++ explicitly.
+
+  Phase 1: CMake Cross-Compilation Infrastructure
+
+  New file: cmake/ohos.cmake
+  OHOS platform configuration module. Sets HOST_OHOS=TRUE, HOST_LINUX=FALSE, adds -D__OHOS__ compiler define and -Wno-unused-command-line-argument (clang-15 warns on some flags that Linux clang accepts silently).
+
+  Modified: cmake/CMakeLists.txt
+  - Added elseif(CMAKE_SYSTEM_NAME STREQUAL "OHOS") branch that sets HOST_OHOS=TRUE and includes ohos.cmake
+  - Wrapped -stdlib=libc++ in if(NOT HOST_OHOS) — OHOS clang uses its own libc++ automatically; passing the flag explicitly breaks sysroot resolution
+  - Wrapped cpu_features subdirectory (x86 Linux-specific) in if(NOT HOST_OHOS), providing an empty INTERFACE stub target for OHOS so targets that target_link_libraries(...cpu_features) still configure cleanly
+  - Wrapped find_package(ICU) in if(NOT HOST_OHOS) and added OHOS-specific imported targets pointing to the NDK's single libicu.so
+
+  OHOS build invocation (cmake/build_ohos.sh):
+  cmake "${SCRIPT_DIR}" \
+      -DCMAKE_TOOLCHAIN_FILE="/opt/ohos-sdk/.../ohos.toolchain.cmake" \
+      -DOHOS_ARCH=x86_64
+
+  Phase 2: Logging — HiLog Backend
+
+  ART uses __android_log_* throughout. The strategy: keep the internal API identical (no ART source changes) and substitute a different backend on OHOS.
+
+  New file: cmake/liblog/log_stub_ohos.cpp
+  Implements the full __android_log_* API, routing output through OH_LOG_Print() from <hilog/log.h>. Android log priorities map to HiLog levels:
+
+  ┌────────────────┬───────────────┐
+  │    Android     │     HiLog     │
+  ├────────────────┼───────────────┤
+  │ VERBOSE, DEBUG │ LOG_DEBUG (3) │
+  ├────────────────┼───────────────┤
+  │ INFO           │ LOG_INFO (4)  │
+  ├────────────────┼───────────────┤
+  │ WARN           │ LOG_WARN (5)  │
+  ├────────────────┼───────────────┤
+  │ ERROR          │ LOG_ERROR (6) │
+  ├────────────────┼───────────────┤
+  │ FATAL          │ LOG_FATAL (7) │
+  └────────────────┴───────────────┘
+
+  HiLog domain 0x0A27 is used (the ASCII value of "ART"). The tag passes through unchanged from the Android logging API.
+
+  Modified: cmake/liblog/CMakeLists.txt
+  Selects source file and links HiLog conditionally:
+  if(HOST_OHOS)
+      set(LIBLOG_SOURCES log_stub_ohos.cpp)
+      target_link_libraries(log PRIVATE hilog_ndk.z)
+  else()
+      set(LIBLOG_SOURCES log_stub.cpp)
+  endif()
+
+  Phase 3: Missing System Libraries
+
+  libcap (Linux capabilities) — not in OHOS NDK
+
+  Modified cmake/libart-runtime/CMakeLists.txt:
+  - Wrapped target_link_libraries(... cap) in if(NOT HOST_OHOS)
+  - Added -DART_NO_LIBCAP compile define on OHOS to suppress cap_get_proc call sites in art/runtime/
+
+  libcrypto (OpenSSL SHA-1) — not in OHOS NDK
+
+  Modified cmake/dex2oat/CMakeLists.txt:
+  - Wrapped target_link_libraries(... crypto) in if(NOT HOST_OHOS)
+  - Added -DART_NO_OPENSSL on OHOS, skipping the SHA-1 build-ID computation in elf_writer_quick.cc
+
+  Phase 4: Signal Chain — OHOS musl libc.so Name
+
+  Modified: art/sigchainlib/sigchain.cc (3-line change)
+
+  The signal chain library uses dlopen to get a handle to libc to retrieve the raw signal functions before ART intercepts them. The library name is platform-specific:
+
+  #elif defined(__OHOS__)
+    constexpr const char* libc_name = "libc.so";
+  #elif defined(__GLIBC__)
+    constexpr const char* libc_name = "libc.so.6";
+
+  On OHOS, musl's shared library is libc.so (not libc_musl.so or libc.so.6).
+
+  ---
+  Chapter 3: JNI Library Fixes — ICU and BoringSSL
+
+  After the core ART libraries cross-compiled successfully, the JNI libraries (libjavacore.so, libopenjdk.so) required three additional OHOS-specific fixes.
+
+  Fix A: unicode/char16ptr.h Not Found
+
+  Root cause (multi-layer):
+
+  1. The OHOS NDK ships only 29 minimal ICU C-API headers.
+  2. The OHOS sysroot's utypes.h unconditionally defines #define U_SHOW_CPLUSPLUS_API 0 (no #ifndef guard) at line 57, suppressing all ICU C++ classes.
+  3. The OHOS clang cross-compiler re-roots /usr/include to ${SYSROOT}/usr/include, so any attempt to add the host machine's /usr/include to the include path resolves silently to the wrong (OHOS sysroot)
+  location.
+
+  Solution: project-local ICU stubs at a non-/usr absolute path that bypasses sysroot re-rooting.
+
+  New file: cmake/compat/icu/unicode/char16ptr.h
+  Provides the icu::Char16Ptr class and toUCharPtr/toChar16Ptr conversion helpers in a minimal header that never includes utypes.h. Only includes unicode/umachine.h (C-only, safe). Defines U_ALIASING_BARRIER via
+  inline assembly for strict-aliasing compliance.
+
+  New file: cmake/compat/icu/unicode/uversion.h
+  Provides the UVersionInfo typedef (uint8_t[4]), U_MAX_VERSION_LENGTH, U_MAX_VERSION_STRING_LENGTH, and declarations for u_versionToString, u_getVersion, u_getUnicodeVersion.
+
+  New file: cmake/compat/icu/unicode/ulocdata.h
+  Declares ulocdata_getCLDRVersion(UVersionInfo, UErrorCode*).
+
+  Modified: cmake/libjavacore/CMakeLists.txt
+  if(HOST_OHOS)
+      target_include_directories(javacore PRIVATE
+          ${CMAKE_CURRENT_SOURCE_DIR}/../compat/icu)
+  endif()
+
+  Fix B: Duplicate Symbols BN_le2bn / BN_bn2le_padded
+
+  Root cause: boringssl_compat.c was compiled on all platforms to supply these functions which system OpenSSL lacks. On OHOS, the full BoringSSL libcrypto.a is linked (OHOS has no system OpenSSL), and it already
+  defines these functions — causing a linker duplicate-symbol error.
+
+  Modified: cmake/libjavacore/CMakeLists.txt
+  Both the source file and its force-include compile flag are now conditional on NOT HOST_OHOS:
+  if(NOT HOST_OHOS)
+      list(APPEND JAVACORE_SOURCES boringssl_compat.c)
+  endif()
+  # ... and in compile options:
+  $<$<NOT:$<BOOL:${HOST_OHOS}>>:-include .../boringssl_compat.h>
+
+  Fix C: Undefined ICU Version Symbols
+
+  Root cause: The OHOS NDK's libicu.so link-time stub exports only 529 symbols. ulocdata_getCLDRVersion, u_versionToString, u_getVersion, and u_getUnicodeVersion are not among them, so libjavacore.so fails to
+  link.
+
+  New file: cmake/libjavacore/icu_compat_ohos.c
+  Provides __attribute__((visibility("hidden"))) fallback implementations of all four missing functions with hardcoded version values (ICU 69.1, Unicode 14.0, CLDR 41). Hidden visibility ensures they are resolved
+   inside libjavacore.so at link time without being re-exported, which would conflict with any real ICU symbols at runtime.
+
+  Result: The OHOS cross-build completed successfully. All C/C++ libraries and binaries built and linked cleanly for OHOS x86_64.
+
+  ---
+  Chapter 4: Android Framework Shim Layer (Phase 3b)
+
+  Architecture
+
+  Android apps are written against the android.* Java API. ART can execute any valid DEX bytecode, but a bare ART instance provides no android.* classes — those live in the Android framework (framework.jar,
+  core-oj.jar, etc.) which is deeply coupled to the Soong build and Android system services. To run even a trivial "Hello World" Android app on OHOS-hosted ART without porting the entire Android framework, a
+  minimal shim layer was implemented from scratch.
+
+  The shim covers only the API surface needed for a basic Activity + TextView app. It is pure Java — no native code, no JNI — and compiles with a standard javac. All files live in cmake/android-compat/.
+
+  Entry Point: ActivityThread.main()
+
+  On Android, apps are launched by the system's ActivityThread class. The shim replicates this as a standard public static void main(String[] args) entry point that dalvikvm64 can invoke directly:
+
+  dalvikvm64 -cp classes.dex android.app.ActivityThread com.example.hello.MainActivity
+
+  ActivityThread.main():
+  1. Calls Looper.prepareMainLooper() (no-op in Phase 3b)
+  2. Constructs an anonymous Context implementation with stub Resources and package name
+  3. Creates an Application instance, attaches the context, calls app.onCreate()
+  4. Reflectively instantiates the named Activity subclass using Class.forName() + getDeclaredConstructor().newInstance()
+  5. Calls activity.attach(context, app) to wire up the base context
+  6. Drives the full lifecycle: onCreate(null) → onStart() → onResume()
+  7. Calls Looper.loop() (no-op)
+  8. Tears down: onPause() → onStop() → onDestroy()
+
+  Framework Classes
+
+  Context hierarchy
+
+  Context (abstract) → ContextWrapper (delegates to mBase) → Application / Activity
+
+  Context declares three abstract methods: getResources(), getPackageName(), getSystemService(String). Concrete helpers (getString, startActivity, runOnUiThread) are implemented in terms of those.
+
+  View hierarchy
+
+  View (base) → ViewGroup (container) → (widget subclasses)
+  View → TextView
+
+  View implements: id, visibility, geometry (left/top/right/bottom), the three-phase UI pipeline (measure → layout → draw), padding, LayoutParams, click listeners, and the nested MeasureSpec class with EXACTLY,
+  AT_MOST, and UNSPECIFIED constants.
+
+  ViewGroup manages an ArrayList<View> of children and propagates measure/layout/draw to each. Provides LayoutParams and MarginLayoutParams as nested classes.
+
+  TextView stores text in mText, calls Log.i("TextView", "setText: ...") on every setText(), and stubs onMeasure() using Paint.measureText(). onDraw() calls canvas.drawText() (a no-op in Phase 3b).
+
+  Activity.setContentView(View)
+
+  Rather than silently dropping the view tree, setContentView immediately triggers a synthetic UI pass so that TextView.setText() output appears on stdout during the onCreate() call:
+  view.measure(MeasureSpec.makeMeasureSpec(1080, MeasureSpec.EXACTLY),
+               MeasureSpec.makeMeasureSpec(1920, MeasureSpec.EXACTLY));
+  view.layout(0, 0, 1080, 1920);
+  view.draw(new Canvas());  // stub Canvas — all draw calls are no-ops
+
+  Complete class inventory
+
+  ┌─────────────────────┬────────────────┬────────────────────────────────────────────────────────┐
+  │       Package       │     Class      │                        Purpose                         │
+  ├─────────────────────┼────────────────┼────────────────────────────────────────────────────────┤
+  │ android.util        │ Log            │ i/d/w/e/v() → stdout/stderr                            │
+  ├─────────────────────┼────────────────┼────────────────────────────────────────────────────────┤
+  │ android.os          │ Bundle         │ Key-value store (HashMap<String,Object>)               │
+  ├─────────────────────┼────────────────┼────────────────────────────────────────────────────────┤
+  │ android.os          │ Looper         │ Stub main looper; all methods no-op                    │
+  ├─────────────────────┼────────────────┼────────────────────────────────────────────────────────┤
+  │ android.os          │ Handler        │ Stub handler; post(Runnable) runs immediately          │
+  ├─────────────────────┼────────────────┼────────────────────────────────────────────────────────┤
+  │ android.graphics    │ Color          │ ARGB constants + argb()/rgb() helpers                  │
+  ├─────────────────────┼────────────────┼────────────────────────────────────────────────────────┤
+  │ android.graphics    │ Paint          │ Paint attributes; measureText()/getFontSpacing() stubs │
+  ├─────────────────────┼────────────────┼────────────────────────────────────────────────────────┤
+  │ android.graphics    │ Canvas         │ All draw methods are no-ops                            │
+  ├─────────────────────┼────────────────┼────────────────────────────────────────────────────────┤
+  │ android.graphics    │ Rect           │ Integer axis-aligned rectangle                         │
+  ├─────────────────────┼────────────────┼────────────────────────────────────────────────────────┤
+  │ android.graphics    │ Bitmap         │ Stub; createBitmap() returns placeholder               │
+  ├─────────────────────┼────────────────┼────────────────────────────────────────────────────────┤
+  │ android.view        │ Gravity        │ Layout gravity constants                               │
+  ├─────────────────────┼────────────────┼────────────────────────────────────────────────────────┤
+  │ android.view        │ ViewParent     │ Interface: requestLayout, invalidateChild, etc.        │
+  ├─────────────────────┼────────────────┼────────────────────────────────────────────────────────┤
+  │ android.view        │ View           │ Full base view with MeasureSpec                        │
+  ├─────────────────────┼────────────────┼────────────────────────────────────────────────────────┤
+  │ android.view        │ ViewGroup      │ Child management + measure/layout/draw delegation      │
+  ├─────────────────────┼────────────────┼────────────────────────────────────────────────────────┤
+  │ android.widget      │ TextView       │ Text display with setText() logging                    │
+  ├─────────────────────┼────────────────┼────────────────────────────────────────────────────────┤
+  │ android.content.res │ AssetManager   │ Stub; open() throws "Phase 3c"                         │
+  ├─────────────────────┼────────────────┼────────────────────────────────────────────────────────┤
+  │ android.content.res │ Resources      │ Stub resolver; DisplayMetrics placeholders             │
+  ├─────────────────────┼────────────────┼────────────────────────────────────────────────────────┤
+  │ android.content     │ Context        │ Abstract base                                          │
+  ├─────────────────────┼────────────────┼────────────────────────────────────────────────────────┤
+  │ android.content     │ ContextWrapper │ Delegation wrapper                                     │
+  ├─────────────────────┼────────────────┼────────────────────────────────────────────────────────┤
+  │ android.content     │ Intent         │ Action, flags, extras; ACTION_* constants              │
+  ├─────────────────────┼────────────────┼────────────────────────────────────────────────────────┤
+  │ android.net         │ Uri            │ String URI wrapper                                     │
+  ├─────────────────────┼────────────────┼────────────────────────────────────────────────────────┤
+  │ android.app         │ Application    │ Global app state; onCreate() hook                      │
+  ├─────────────────────┼────────────────┼────────────────────────────────────────────────────────┤
+  │ android.app         │ Activity       │ Full lifecycle + setContentView                        │
+  ├─────────────────────┼────────────────┼────────────────────────────────────────────────────────┤
+  │ android.app         │ ActivityThread │ Entry point — main(String[])                           │
+  └─────────────────────┴────────────────┴────────────────────────────────────────────────────────┘
+
+  Hello World Test App
+
+  testapp/com/example/hello/MainActivity.java:
+  public class MainActivity extends Activity {
+      @Override
+      protected void onCreate(Bundle savedInstanceState) {
+          super.onCreate(savedInstanceState);
+          TextView tv = new TextView(this);
+          tv.setTextSize(24f);
+          tv.setText("Hello, OpenHarmony!");
+          setContentView(tv);
+      }
+  }
+
+  Expected stdout output when run on OHOS ART:
+  I/ActivityThread: Starting activity: com.example.hello.MainActivity
+  I/Activity: MainActivity.onCreate()
+  I/MainActivity: Hello from ART on OHOS!
+  I/TextView: setText: "Hello, OpenHarmony!"
+  I/Activity: setContentView: TextView{text="Hello, OpenHarmony!"}
+  I/Activity: MainActivity.onStart()
+  I/Activity: MainActivity.onResume()
+  I/ActivityThread: Activity running — entering (stub) main loop
+  I/Activity: MainActivity.onPause()
+  I/Activity: MainActivity.onStop()
+  I/Activity: MainActivity.onDestroy()
+  I/ActivityThread: ActivityThread exiting normally
+
+  Build Script (cmake/android-compat/build.sh)
+
+  Three targets:
+
+  ┌────────────────────┬──────────────────────────────────┬───────────────────────┐
+  │      Command       │              Action              │       Requires        │
+  ├────────────────────┼──────────────────────────────────┼───────────────────────┤
+  │ ./build.sh classes │ javac --release 8 → .class files │ javac                 │
+  ├────────────────────┼──────────────────────────────────┼───────────────────────┤
+  │ ./build.sh dex     │ classes + d8 → classes.dex       │ javac, d8             │
+  ├────────────────────┼──────────────────────────────────┼───────────────────────┤
+  │ ./build.sh run     │ dex + execute on host ART        │ javac, d8, dalvikvm64 │
+  └────────────────────┴──────────────────────────────────┴───────────────────────┘
+
+  The script auto-searches for d8 in PATH and in common Android SDK installation directories (~/Android/Sdk/build-tools, ~/android-sdk/build-tools, /opt/android-sdk/build-tools). Uses --release 8 instead of the
+  deprecated -source 8 -target 8 to avoid javac warnings.
+
+  ---
+  Current Status
+
+  ┌─────────────────────────────────────────────────────────────┬──────────────────────────────────────────────────────┐
+  │                          Work item                          │                        Status                        │
+  ├─────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────┤
+  │ Soong → CMake build system for ART (Linux host)             │ Complete                                             │
+  ├─────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────┤
+  │ All external dependencies built from source                 │ Complete                                             │
+  ├─────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────┤
+  │ JNI runtime libraries (libjavacore, libopenjdk, etc.)       │ Complete                                             │
+  ├─────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────┤
+  │ OHOS CMake cross-compilation infrastructure                 │ Complete                                             │
+  ├─────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────┤
+  │ OHOS HiLog logging backend                                  │ Complete                                             │
+  ├─────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────┤
+  │ OHOS missing library conditionals (libcap, libcrypto)       │ Complete                                             │
+  ├─────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────┤
+  │ OHOS sigchain libc.so name                                  │ Complete                                             │
+  ├─────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────┤
+  │ OHOS ICU header stubs (char16ptr.h, uversion.h, ulocdata.h) │ Complete                                             │
+  ├─────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────┤
+  │ OHOS ICU missing-symbol fallbacks (icu_compat_ohos.c)       │ Complete                                             │
+  ├─────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────┤
+  │ OHOS BoringSSL duplicate-symbol fix                         │ Complete                                             │
+  ├─────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────┤
+  │ OHOS cross-build result                                     │ Succeeds — all targets build and link                │
+  ├─────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────┤
+  │ Android framework shim (Java, Phase 3b)                     │ Complete — compiles cleanly                          │
+  ├─────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────┤
+  │ DEX conversion                                              │ Pending — d8 (Android build-tools) not yet installed │
+  ├─────────────────────────────────────────────────────────────┼──────────────────────────────────────────────────────┤
+  │ End-to-end run on OHOS device/emulator                      │ Pending — no device/emulator available               │
+  └─────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────┘
+
